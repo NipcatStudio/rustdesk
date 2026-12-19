@@ -1,0 +1,395 @@
+name: Nipcat RustDesk
+on:
+  push:
+    tags: ['v*-nipcat.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (can be new for a dry run)
+        required: true
+        type: string
+      platforms:
+        type: choice
+        options: [all, windows, macos]
+        default: all
+      macos_runner:
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+      dry_run:
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      platforms:
+        type: string
+        default: all
+      macos_runner:
+        type: string
+        default: macos-26
+      dry_run:
+        type: boolean
+        default: true
+    secrets:
+      MACOS_P12_BASE64: {required: false}
+      MACOS_P12_PASSWORD: {required: false}
+      MACOS_CODESIGN_IDENTITY: {required: false}
+      APPLE_ID: {required: false}
+      APPLE_TEAM_ID: {required: false}
+      APPLE_APP_PASSWORD: {required: false}
+
+permissions:
+  contents: read
+concurrency:
+  group: nipcat-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+  VCPKG_BINARY_SOURCES: clear
+  VCPKG_CMAKE_VERSION: '4.3.0'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      msi: ${{ steps.plan.outputs.msi }}
+      short: ${{ steps.plan.outputs.short }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate inputs and prepare version metadata
+        id: plan
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          MAC_RUNNER: ${{ inputs.macos_runner || 'macos-26' }}
+          DRY: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nipcat\.[0-9]+$ ]]
+          [[ "$PLATFORMS" =~ ^(all|windows|macos)$ ]]
+          [[ "$MAC_RUNNER" =~ ^macos-(26|15)$ ]]
+          source=$(git rev-parse HEAD)
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            source=$(git rev-parse "refs/tags/$TAG^{commit}")
+          else
+            test "$DRY" = true
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$source" = "$(git rev-parse HEAD)"; fi
+          if [[ "$DRY" != true || "$source" != "$(git rev-parse HEAD)" ]]; then
+            git merge-base --is-ancestor "$source" origin/main
+          fi
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          node scripts/nipcat-release/nipcat-release-notes.mjs prepare "$TAG"
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Check upstream ancestry and privacy
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+          BASE: ${{ steps.plan.outputs.base }}
+        run: |
+          node scripts/nipcat-release/nipcat-sync-replay.mjs verify "$SOURCE" "$BASE"
+          node --test scripts/nipcat-release/tests/*.test.mjs
+
+  bridge-windows:
+    needs: prepare
+    if: inputs.platforms != 'macos'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bridge.yml
+    with:
+      source: ${{ needs.prepare.outputs.source }}
+      modern: false
+
+  bridge-macos:
+    needs: prepare
+    if: inputs.platforms != 'windows'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bridge.yml
+    with:
+      source: ${{ needs.prepare.outputs.source }}
+      modern: true
+
+  build-windows:
+    needs: [prepare, bridge-windows]
+    runs-on: windows-2022
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      MSI_VERSION: ${{ needs.prepare.outputs.msi }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-windows
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: '15.0.6'
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          channel: stable
+          flutter-version: '3.24.5'
+          architecture: x64
+      - name: Install verified RustDesk engine
+        run: |
+          flutter precache --windows
+          if ($LASTEXITCODE) { throw 'Precache failed' }
+          Invoke-WebRequest https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile engine.zip
+          if ((Get-FileHash engine.zip).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'Engine checksum mismatch' }
+          Expand-Archive engine.zip -DestinationPath engine
+          $sdk = Split-Path (Split-Path (Get-Command flutter.bat).Source)
+          Copy-Item engine/* "$sdk/bin/cache/artifacts/engine/windows-x64-release" -Recurse -Force
+      - name: Patch Flutter and resolve locked dependencies
+        shell: bash
+        run: |
+          patch="$PWD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          (cd "$(dirname "$(dirname "$(which flutter)")")" && git apply "$patch")
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75'
+          components: rustfmt
+          targets: x86_64-pc-windows-msvc
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: ${{ runner.temp }}/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+      - name: Build and test Windows client
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+          python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          features=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
+          cargo test --locked --release --lib --features "$features" -- reverse_session_takeover::tests server::mouse_capture_watch::tests nipcat_
+          (cd flutter && flutter test test/connection_manager_presentation_test.dart test/remote_display_tabs_test.dart test/remote_mouse_capture_test.dart test/cursor_size_test.dart)
+          mv flutter/build/windows/x64/runner/Release rustdesk
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+        with:
+          msbuild-architecture: x86
+      - name: Build WindowInjection.dll
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/rustdesk-org/RustDeskTempTopMostWindow injection
+          git -C injection checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          if ($LASTEXITCODE) { throw 'Invalid WindowInjection revision' }
+          msbuild injection/WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE) { throw 'WindowInjection failed' }
+          Copy-Item injection/WindowInjection/x64/Release/WindowInjection.dll rustdesk/
+      - name: Include upstream drivers
+        run: |
+          # Download usbmmidd_v2.zip and extract it to ./rustdesk
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+
+          # Download printer driver files and extract them to ./rustdesk
+          try {
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+
+            # Check and move the files. The hashes live here, not in a sha256sums file from the
+            # same release, so replacing the release assets cannot also replace what they are checked against.
+            $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
+            $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
+            $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
+            $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
+            if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {
+                Write-Output "rustdesk_printer_driver_v4-1.4, checksums match, extract the file."
+                Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+                mkdir ./rustdesk/drivers
+                mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+                Expand-Archive printer_driver_adapter.zip -DestinationPath .
+                mv -Force .\printer_driver_adapter.dll ./rustdesk
+            } elseif ($checksum_driver -ne $downloadsum_driver.Hash) {
+                # `exit`, not `throw` or Write-Error: the catch below would swallow those and build without the driver.
+                Write-Output "::error::rustdesk_printer_driver_v4-1.4.zip: SHA-256 mismatch"
+                exit 1
+            } else {
+                Write-Output "::error::printer_driver_adapter.zip: SHA-256 mismatch"
+                exit 1
+            }
+          } catch {
+              Write-Warning "Optional upstream printer driver unavailable."
+          }
+      - name: Build WiX v4 installer and package payload
+        run: |
+          foreach ($file in 'rustdesk.exe','librustdesk.dll','data/app.so','WindowInjection.dll') {
+            if (!(Test-Path "rustdesk/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          New-Item -ItemType Directory artifacts
+          Push-Location res/msi
+          python preprocess.py --arp -d ../../rustdesk --version "$env:MSI_VERSION"
+          if ($LASTEXITCODE) { throw 'MSI preprocessing failed' }
+          nuget restore msi.sln
+          if ($LASTEXITCODE) { throw 'NuGet restore failed' }
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE) { throw 'MSI build failed' }
+          $msi = @(Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi)
+          if ($msi.Count -ne 1) { throw 'Expected one MSI' }
+          Pop-Location
+          Copy-Item $msi[0].FullName "artifacts/rustdesk-$env:TAG-x64.msi"
+          Compress-Archive -Path rustdesk/* -DestinationPath "artifacts/rustdesk-$env:TAG-x64-payload.zip"
+          node scripts/nipcat-release/nipcat-release-notes.mjs package "$env:TAG" windows
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows
+          path: artifacts/
+          if-no-files-found: error
+
+  build-macos:
+    needs: [prepare, bridge-macos]
+    runs-on: ${{ inputs.macos_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.3'
+      SHORT_VERSION: ${{ needs.prepare.outputs.short }}
+      HAS_CERT: ${{ secrets.MACOS_P12_BASE64 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          brew install llvm create-dmg gnu-sed
+          command -v pkg-config || brew install pkg-config
+          echo "$(brew --prefix gnu-sed)/libexec/gnubin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/nasm"
+          curl -fsSL -o "$RUNNER_TEMP/nasm/nasm-2.16.03-macosx.zip" https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  $RUNNER_TEMP/nasm/nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/nasm/nasm-2.16.03-macosx.zip" -d "$RUNNER_TEMP/nasm"
+          "$RUNNER_TEMP/nasm/nasm-2.16.03/nasm" --version
+          echo "$RUNNER_TEMP/nasm/nasm-2.16.03" >> "$GITHUB_PATH"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: '3.44.9'
+      - name: Patch Flutter and resolve locked dependencies
+        run: |
+          flutter config --no-enable-swift-package-manager
+          sed -i 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$(dirname "$(which flutter)")/../packages/flutter/lib/src/scheduler/binding.dart"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          cd flutter && flutter pub get --enforce-lockfile
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.81'
+          targets: aarch64-apple-darwin
+          components: rustfmt
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-macos
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+      - name: Build and test Apple Silicon client
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet arm64-osx --x-install-root="$VCPKG_ROOT/installed"
+          MIN_MACOS_VERSION="$MACOSX_DEPLOYMENT_TARGET"
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+          features=$(./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
+          cargo test --locked --release --lib --features "$features" -- nipcat_ reverse_session_takeover::tests server::mouse_capture_watch::tests
+          cd flutter && flutter test test/connection_manager_presentation_test.dart test/remote_display_tabs_test.dart test/remote_mouse_capture_test.dart test/cursor_size_test.dart
+      - name: Import optional Developer ID
+        if: env.HAS_CERT == 'true'
+        uses: apple-actions/import-codesign-certs@253ddeeac23f2bdad1646faac5c8c2832e800071
+        with:
+          p12-file-base64: ${{ secrets.MACOS_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_P12_PASSWORD }}
+      - name: Sign and package
+        env:
+          SIGNER: ${{ secrets.MACOS_P12_BASE64 && secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+        run: |
+          app=flutter/build/macos/Build/Products/Release/RustDesk.app
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleName raw "$plist")" = RustDesk
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.carriez.rustdesk
+          plutil -replace CFBundleShortVersionString -string "$SHORT_VERSION" "$plist"
+          plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$SHORT_VERSION"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$BUILD_NUMBER"
+          bash .github/scripts/sign-macos-app.sh "$app" "$SIGNER" flutter/macos/Runner/Release.entitlements
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          mkdir artifacts
+          dmg="artifacts/rustdesk-$TAG-aarch64.dmg"
+          create-dmg --icon RustDesk.app 200 190 --hide-extension RustDesk.app --window-size 800 400 --app-drop-link 600 185 "$dmg" "$app"
+          if [[ "$SIGNER" != '-' ]]; then codesign --timestamp --sign "$SIGNER" "$dmg"; fi
+      - name: Notarize when credentials are available
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          SIGNED: ${{ secrets.MACOS_P12_BASE64 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
+        run: |
+          if [[ "$SIGNED" == true && -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            dmg="artifacts/rustdesk-$TAG-aarch64.dmg"
+            xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$dmg"
+          fi
+      - run: node scripts/nipcat-release/nipcat-release-notes.mjs package "$TAG" macos
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: macos
+          path: artifacts/
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, build-windows, build-macos]
+    if: >-
+      always() && !cancelled() && inputs.dry_run != true &&
+      needs.prepare.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        continue-on-error: true
+        if: needs.build-windows.result == 'success'
+        with:
+          name: windows
+          path: incoming/windows
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        continue-on-error: true
+        if: needs.build-macos.result == 'success'
+        with:
+          name: macos
+          path: incoming/macos
+      - name: Publish verified assets without replacing existing files or notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.prepare.outputs.source }}
+          WINDOWS: ${{ needs.build-windows.result }}
+          MACOS: ${{ needs.build-macos.result }}
+        run: node scripts/nipcat-release/publish.mjs

@@ -1,0 +1,32 @@
+name: Review upstream stable release
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '21 4 * * 2'
+
+permissions: {}
+concurrency:
+  group: nipcat-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'NipcatStudio/rustdesk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test scripts/nipcat-release/tests/*.test.mjs
+      - name: Replay to a new review branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node scripts/nipcat-release/nipcat-sync-replay.mjs sync
