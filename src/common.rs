@@ -1066,7 +1066,23 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
     }
 }
 
+// Nipcat retains RustDesk's app identity and preferences. Never let an inherited
+// setting replace a desktop build with the official distribution.
+pub(crate) const STOCK_UPDATES: bool = !cfg!(any(windows, target_os = "macos"));
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn nipcat_skips_stock_feed() {
+    assert!(!STOCK_UPDATES);
+    *SOFTWARE_UPDATE_URL.lock().unwrap() = "stale".into();
+    do_check_software_update().unwrap();
+    assert!(SOFTWARE_UPDATE_URL.lock().unwrap().is_empty());
+}
+
 pub fn check_software_update() {
+    if !STOCK_UPDATES {
+        return;
+    }
     if is_custom_client() {
         return;
     }
@@ -1186,6 +1202,10 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    if !STOCK_UPDATES {
+        clear_software_update_url();
+        return Ok(());
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
