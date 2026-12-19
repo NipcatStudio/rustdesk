@@ -91,6 +91,8 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     initial_clipboard_pending: bool,
     first_frame: bool,
+    #[cfg(windows)]
+    reverse_desktop: Option<crate::reverse_session_takeover::IncomingDesktop>,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
     data_count: Arc<AtomicUsize>,
@@ -113,6 +115,8 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    #[cfg(windows)]
+    reverse_takeover_allowed: bool,
 }
 
 impl ParsedPeerInfo {
@@ -143,6 +147,8 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             initial_clipboard_pending: false,
             first_frame: false,
+            #[cfg(windows)]
+            reverse_desktop: None,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
             data_count: Arc::new(AtomicUsize::new(0)),
@@ -195,6 +201,15 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        #[cfg(windows)]
+        let reverse_desktop = if conn_type == ConnType::DEFAULT_CONN
+            && !self.handler.lc.read().unwrap().view_only.v
+        {
+            crate::reverse_session_takeover::snapshot_before_dial(&self.handler.get_id()).await
+        } else {
+            None
+        };
+
         match Client::start(
             &self.handler.get_id(),
             key,
@@ -205,6 +220,10 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                #[cfg(windows)]
+                if direct && stream_type == "TCP" {
+                    self.reverse_desktop = reverse_desktop;
+                }
                 self.handler
                     .connection_round_state
                     .lock()
@@ -324,6 +343,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                #[cfg(windows)]
+                                if matches!(&d, Data::ReverseDesktopFrameDecoded) {
+                                    self.handle_reverse_desktop_frame(round).await;
+                                    continue;
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -752,6 +776,24 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             tokio::task::spawn_blocking(read_clipboard);
         });
+    }
+
+    #[cfg(windows)]
+    async fn handle_reverse_desktop_frame(&mut self, round: u32) {
+        let eligible = self.is_connected
+            && self.peer_info.reverse_takeover_allowed
+            && *self.handler.server_keyboard_enabled.read().unwrap()
+            && !self.handler.lc.read().unwrap().view_only.v;
+        if eligible {
+            if let Some(incoming) = self.reverse_desktop.take() {
+                crate::reverse_session_takeover::take_over(
+                    incoming,
+                    &self.handler.connection_round_state,
+                    round,
+                )
+                .await;
+            }
+        }
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
@@ -2287,6 +2329,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(windows)]
+                    Some(misc::Union::RemoteMouseCaptureState(capture)) => {
+                        if self.is_connected && self.handler.is_default() && capture.token != 0 {
+                            if capture.state == 2 {
+                                hbb_common::throttled_log!(std::time::Duration::from_secs(2), info,
+                                    "[RemoteCapture] controller received Captured");
+                            }
+                            self.handler.set_remote_mouse_capture(capture.token, capture.state);
+                        }
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
@@ -2625,6 +2677,13 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
+            #[cfg(windows)]
+            {
+                self.peer_info.reverse_takeover_allowed = platform_additions
+                    .get(crate::reverse_session_takeover::PEER_CAPABILITY)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            }
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")
                 .map(|v| v.as_bool())
@@ -2923,6 +2982,15 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        #[cfg(windows)]
+        let mut decoded = if self.is_connected
+            && self.peer_info.reverse_takeover_allowed
+            && self.reverse_desktop.is_some()
+        {
+            Some(self.sender.clone())
+        } else {
+            None
+        };
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2941,6 +3009,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
                     handler.on_texture(display, _texture);
+                }
+                #[cfg(windows)]
+                if let Some(sender) = decoded.take() {
+                    let _ = sender.send(Data::ReverseDesktopFrameDecoded);
                 }
             },
         );

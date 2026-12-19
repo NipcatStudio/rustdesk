@@ -1400,6 +1400,19 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
         child: Text(translate('Relative mouse mode'))));
   }
 
+  if (isDefaultConn &&
+      !ffiModel.viewOnly &&
+      ffiModel.keyboard &&
+      ffi.inputModel.supportsRemoteMouseCapture) {
+    v.add(TToggleMenu(
+      value: ffi.inputModel.followRemoteMouseCapture.value,
+      onChanged: (enabled) {
+        if (enabled != null) ffi.inputModel.setFollowRemoteMouseCapture(enabled);
+      },
+      child: Text(translate('Follow remote mouse capture')),
+    ));
+  }
+
   // reverse mouse wheel
   if (ffiModel.keyboard) {
     var optionValue =

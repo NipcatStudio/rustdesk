@@ -764,11 +764,49 @@ class RelativeMouseModel {
     }
   }
 
-  Future<void> updatePointerLockCenter({Offset? localCenter}) async {
+  bool _autoWindowsLock = false;
+  String lastAutoLockResult = 'local-lock-refused';
+
+  Future<bool> acquireAutoWindowsLock(bool Function() isCurrent) async {
+    final size = _imageWidgetSize;
+    if (!isWindows ||
+        enabled.value ||
+        _disposed ||
+        !isSupported ||
+        size == null ||
+        size.isEmpty) {
+      lastAutoLockResult = 'local-lock-refused-precondition';
+      return false;
+    }
+    lastAutoLockResult = 'local-lock-refused';
+    final request = ++_enableRequestId;
+    await updatePointerLockCenter(allowAutoLock: () {
+      return !_disposed &&
+          request == _enableRequestId &&
+          isCurrent() &&
+          !enabled.value &&
+          keyboardPerm() &&
+          getPointerInsideImage() &&
+          _pointerRegionTopLeftGlobal != null;
+    });
+    return _autoWindowsLock;
+  }
+
+  void releaseAutoWindowsLock() {
+    if (_autoWindowsLock) setRelativeMouseMode(false);
+  }
+
+  Future<void> updatePointerLockCenter({
+    Offset? localCenter,
+    bool Function()? allowAutoLock,
+  }) async {
     if (!isDesktop) return;
 
     // Null safety check for kWindowId.
     if (kWindowId == null) {
+      if (allowAutoLock != null) {
+        lastAutoLockResult = 'local-lock-refused-window-id';
+      }
       if (enabled.value) {
         _disableWithCleanup();
       }
@@ -778,8 +816,15 @@ class RelativeMouseModel {
     try {
       final wc = WindowController.fromWindowId(kWindowId!);
       final frame = await wc.getFrame();
+      if (allowAutoLock != null && !allowAutoLock()) {
+        lastAutoLockResult = 'local-lock-refused-stale';
+        return;
+      }
 
       if (frame.width <= 0 || frame.height <= 0) {
+        if (allowAutoLock != null) {
+          lastAutoLockResult = 'local-lock-refused-frame';
+        }
         if (enabled.value) {
           _disableWithCleanup();
         }
@@ -872,8 +917,27 @@ class RelativeMouseModel {
         );
       }
 
-      if (enabled.value && isWindows && getPointerInsideImage()) {
+      if (allowAutoLock != null) {
+        if (_pointerLockCenterScreen == null || scale <= 0) {
+          lastAutoLockResult = 'local-lock-refused-frame';
+          return;
+        }
         _applyCursorClipForFrame(frame);
+        if (_cursorClipApplied) {
+          _autoWindowsLock = true;
+          lastAutoLockResult = 'local-lock-acquired';
+          _completeEnableRelativeMouseMode();
+          _recenterMouse();
+        } else {
+          lastAutoLockResult = 'local-lock-refused-clip';
+        }
+      } else if (enabled.value && isWindows && getPointerInsideImage()) {
+        final hadClip = _cursorClipApplied;
+        _applyCursorClipForFrame(frame);
+        if (_autoWindowsLock && !_cursorClipApplied) {
+          _cursorClipApplied = hadClip;
+          _disableWithCleanup();
+        }
       } else if (enabled.value && isWindows && _cursorClipApplied) {
         // Only release if we actually have a clip applied to avoid redundant FFI calls.
         _releaseCursorClip();
@@ -881,6 +945,9 @@ class RelativeMouseModel {
       // macOS: no clip_cursor (CGAssociateMouseAndMouseCursorPosition stops mouse events)
       // Instead, we use recenter method like other platforms.
     } catch (e) {
+      if (allowAutoLock != null) {
+        lastAutoLockResult = 'local-lock-refused-error';
+      }
       if (enabled.value) {
         _disableWithCleanup();
       } else {
@@ -983,6 +1050,11 @@ class RelativeMouseModel {
   }
 
   void _resetState() {
+    if (_autoWindowsLock) {
+      _autoWindowsLock = false;
+      _pendingDeltaX = 0;
+      _pendingDeltaY = 0;
+    }
     // Flush any pending delta before clearing state.
     // This ensures the last buffered movement is sent before values are zeroed.
     // Fire-and-forget: we don't wait for the async send to complete.

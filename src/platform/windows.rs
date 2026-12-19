@@ -219,6 +219,104 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
     }
 }
 
+fn mouse_probe_on_default_desktop() -> bool {
+    unsafe {
+        let is_default = |handle: HANDLE| {
+            let mut name = [0u16; 32];
+            let mut needed = 0;
+            !handle.is_null()
+                && GetUserObjectInformationW(
+                    handle,
+                    UOI_NAME as i32,
+                    name.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&name) as u32,
+                    &mut needed,
+                ) != FALSE
+                && name[..8]
+                    .iter()
+                    .copied()
+                    .eq(b"Default\0".iter().map(|&byte| u16::from(byte)))
+        };
+        let current = GetThreadDesktop(winapi::um::processthreadsapi::GetCurrentThreadId());
+        if !is_default(current.cast()) {
+            return false;
+        }
+        // This probe never changes desktops and does not need input/hook/write rights.
+        let input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if input.is_null() {
+            return false;
+        }
+        let active = is_default(input.cast());
+        CloseDesktop(input);
+        active
+    }
+}
+
+pub(crate) fn mouse_capture_sample(
+    display: &base::message_proto::DisplayInfo,
+) -> crate::server::mouse_capture_watch::Sample {
+    use crate::server::mouse_capture_watch::{
+        cursor_visibility, hidden_cursor_sample, Bounds, CursorVisibility, Sample,
+    };
+    if !mouse_probe_on_default_desktop() {
+        hbb_common::throttled_log!(Duration::from_secs(5), debug,
+            "[RemoteCapture] default input desktop not verified");
+        return Sample::Unknown;
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut cursor: CURSORINFO = std::mem::zeroed();
+        cursor.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if hwnd.is_null() || GetCursorInfo(&mut cursor) == FALSE {
+            hbb_common::throttled_log!(Duration::from_secs(5), debug,
+                "[RemoteCapture] foreground or cursor query unavailable");
+            return Sample::Unknown;
+        }
+        let has_shape = !cursor.hCursor.is_null();
+        let visibility = cursor_visibility(cursor.flags, has_shape);
+        if visibility != CursorVisibility::Hidden {
+            hbb_common::throttled_log!(Duration::from_secs(5), debug,
+                "[RemoteCapture] cursor visibility: {:?}, flags={}, shape={}",
+                visibility, cursor.flags, has_shape);
+            return if visibility == CursorVisibility::Visible {
+                Sample::Released
+            } else {
+                Sample::Unknown
+            };
+        }
+
+        let mut clip: RECT = std::mem::zeroed();
+        let mut window: RECT = std::mem::zeroed();
+        if GetClipCursor(&mut clip) == FALSE || GetWindowRect(hwnd, &mut window) == FALSE {
+            hbb_common::throttled_log!(Duration::from_secs(5), debug,
+                "[RemoteCapture] cursor clipping or foreground rectangle unavailable");
+            return Sample::Unknown;
+        }
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let owns_capture = GetGUIThreadInfo(0, &mut info) != FALSE
+            && !info.hwndCapture.is_null()
+            && GetAncestor(info.hwndCapture, GA_ROOT) == hwnd;
+        if GetForegroundWindow() != hwnd {
+            return Sample::Unknown;
+        }
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let desktop = Bounds(x, y,
+            x.saturating_add(GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+            y.saturating_add(GetSystemMetrics(SM_CYVIRTUALSCREEN)));
+        let clip = Bounds(clip.left, clip.top, clip.right, clip.bottom);
+        let foreground = Bounds(window.left, window.top, window.right, window.bottom);
+        let display = Bounds(display.x, display.y,
+            display.x.saturating_add(display.width), display.y.saturating_add(display.height));
+        let sample = hidden_cursor_sample(hwnd as usize, clip, desktop, foreground, display, owns_capture);
+        hbb_common::throttled_log!(Duration::from_secs(2), debug,
+            "[RemoteCapture] hidden sample: flags={}, shape={}, clip={:?}, desktop={:?}, foreground_rect={:?}, display={:?}, owns_capture={}",
+            cursor.flags, has_shape, clip, desktop, foreground, display, owns_capture);
+        sample
+    }
+}
+
 struct IconInfo(ICONINFO);
 
 impl IconInfo {

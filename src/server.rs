@@ -74,6 +74,8 @@ mod connection;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
+#[cfg(any(windows, test))]
+pub(crate) mod mouse_capture_watch;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
@@ -91,6 +93,8 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    #[cfg(windows)]
+    pub direct_ip_access: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

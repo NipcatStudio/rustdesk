@@ -169,7 +169,15 @@ impl MouseControllable for Enigo {
     }
 
     fn mouse_move_relative(&mut self, x: i32, y: i32) {
-        mouse_event(MOUSEEVENTF_MOVE, 0, x, y);
+        if mouse_event(MOUSEEVENTF_MOVE, 0, x, y) != 1 {
+            let error = unsafe { GetLastError() };
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(5),
+                warn,
+                "SendInput did not submit a relative mouse move (GetLastError={})",
+                error
+            );
+        }
     }
 
     fn mouse_down(&mut self, button: MouseButton) -> crate::ResultType {

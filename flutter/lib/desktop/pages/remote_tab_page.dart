@@ -10,6 +10,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+import 'package:flutter_hbb/desktop/widgets/remote_display_tabs.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -129,6 +130,53 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     }
   }
 
+  Widget _buildDisplayTabs(Widget tabPage) {
+    if (tabPage is! RemotePage) return const SizedBox.shrink();
+    return Obx(() {
+      final ffi = tabPage.displayTabsSession;
+      if (ffi == null || ffi.closed) return const SizedBox.shrink();
+      final model = ffi.ffiModel;
+      final peer = model.pi;
+      if (peer.isSet.isFalse ||
+          model.waitForFirstImage.isTrue ||
+          ffi.inputModel.relativeMouseMode.isTrue) {
+        return const SizedBox.shrink();
+      }
+      final displays = peer.displays.value;
+      if (displays.length < 2) return const SizedBox.shrink();
+      return RemoteDisplayTabs(
+        key: ObjectKey(ffi),
+        displayCount: displays.length,
+        selected: peer.currentDisplayListenable,
+        displayLabel: (index) => translate('#{${index + 1}} monitor'),
+        allDisplaysLabel:
+            peer.isSupportMultiDisplay ? translate('All monitors') : null,
+        onSelected: (index) {
+          final tabs = tabController.state.value;
+          if (!mounted ||
+              tabs.selected < 0 ||
+              tabs.selected >= tabs.tabs.length ||
+              !identical(tabs.selectedTabInfo.page, tabPage) ||
+              !identical(tabPage.displayTabsSession, ffi) ||
+              ffi.closed ||
+              stateGlobal.showTabBar.isFalse ||
+              ffi.inputModel.relativeMouseMode.isTrue ||
+              !identical(model.pi, peer) ||
+              peer.isSet.isFalse ||
+              model.waitForFirstImage.isTrue ||
+              !identical(peer.displays.value, displays) ||
+              index == peer.currentDisplay ||
+              (index == kAllDisplayValue
+                  ? !peer.isSupportMultiDisplay
+                  : index < 0 || index >= displays.length)) {
+            return;
+          }
+          openMonitorInTheSameTab(index, ffi, peer, updateCursorPos: false);
+        },
+      );
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final child = Scaffold(
@@ -136,6 +184,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       body: DesktopTab(
         controller: tabController,
         onWindowCloseButton: handleWindowCloseButton,
+        selectedTabAccessory: _buildDisplayTabs,
         tail: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

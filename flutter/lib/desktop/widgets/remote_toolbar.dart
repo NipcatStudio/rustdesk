@@ -2578,26 +2578,30 @@ class _KeyboardMenu extends StatelessWidget {
       return toggles;
     }
 
-    return _IconSubmenuButton(
-        tooltip: 'Keyboard Settings',
-        svg: "assets/keyboard_mouse.svg",
-        ffi: ffi,
-        color: _ToolbarTheme.blueColor,
-        hoverColor: _ToolbarTheme.hoverBlueColor,
-        menuChildrenGetter: (_) => [
-              keyboardMode(),
-              localKeyboardType(),
-              inputSource(),
-              Divider(),
-              viewMode(),
-              if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]
-                  .contains(pi.platform))
-                showMyCursor(),
-              Divider(),
-              ...toolbarToggles(),
-              ...mouseSpeed(),
-              ...mobileActions(),
-            ]);
+    return Obx(() {
+      final _ = ffi.inputModel.followRemoteMouseCapture.value;
+      final __ = ffi.inputModel.relativeMouseMode.value;
+      return _IconSubmenuButton(
+          tooltip: 'Keyboard Settings',
+          svg: "assets/keyboard_mouse.svg",
+          ffi: ffi,
+          color: _ToolbarTheme.blueColor,
+          hoverColor: _ToolbarTheme.hoverBlueColor,
+          menuChildrenGetter: (_) => [
+                keyboardMode(),
+                localKeyboardType(),
+                inputSource(),
+                Divider(),
+                viewMode(),
+                if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]
+                    .contains(pi.platform))
+                  showMyCursor(),
+                Divider(),
+                ...toolbarToggles(),
+                ...mouseSpeed(),
+                ...mobileActions(),
+              ]);
+    });
   }
 
   mouseSpeed() {

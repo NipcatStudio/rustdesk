@@ -384,6 +384,8 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    #[cfg(windows)]
+    mouse_capture_watch: (super::mouse_capture_watch::Watch, i32),
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -423,6 +425,8 @@ pub struct Connection<'a> {
     show_remote_cursor: bool,
     // by peer
     ip: String,
+    #[cfg(windows)]
+    direct_ip_access: bool,
     // by peer
     disable_keyboard: bool,
     // by peer
@@ -589,6 +593,8 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            #[cfg(windows)]
+            direct_ip_access,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -630,6 +636,8 @@ impl Connection<'_> {
             // Defer display enumeration until login succeeds. Monitor login replaces this
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
+            #[cfg(windows)]
+            mouse_capture_watch: Default::default(),
             stream,
             server,
             hash,
@@ -665,6 +673,8 @@ impl Connection<'_> {
             follow_remote_window: false,
             multi_ui_session: false,
             ip: "".to_owned(),
+            #[cfg(windows)]
+            direct_ip_access,
             disable_audio: false,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             enable_file_transfer: false,
@@ -769,6 +779,8 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
+        let mut mouse_capture_timer =
+            crate::rustdesk_interval(time::interval(Duration::from_millis(50)));
 
         #[cfg(feature = "unix-file-copy-paste")]
         let rx_clip_holder;
@@ -1239,6 +1251,14 @@ impl Connection<'_> {
                                 )).await;
                             }
                         }
+                        #[cfg(windows)]
+                        ipc::Data::ReverseDesktopReplaced => {
+                            conn.send_close_reason_no_retry(
+                                "Replaced by the newer reverse desktop session; automatic retry not allowed",
+                            ).await;
+                            conn.on_close("reverse desktop handover", false).await;
+                            break;
+                        }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
                             if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
@@ -1249,6 +1269,10 @@ impl Connection<'_> {
                         }
                         _ => {}
                     }
+                }
+                _ = mouse_capture_timer.tick(), if conn.mouse_capture_watched() => {
+                    #[cfg(windows)]
+                    conn.send_mouse_capture_state().await;
                 }
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
@@ -2020,12 +2044,18 @@ impl Connection<'_> {
         } else {
             (0, AuthConnType::Remote)
         };
+        #[cfg(windows)]
+        let reverse_desktop = self.reverse_desktop_identity(auth_conn_type);
+        #[cfg(windows)]
+        let allows_reverse_takeover = reverse_desktop.is_some();
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
+            #[cfg(windows)]
+            reverse_desktop,
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2076,6 +2106,15 @@ impl Connection<'_> {
         }
         #[cfg(target_os = "windows")]
         {
+            if self.is_remote() {
+                platform_additions.insert("remote_mouse_capture_v1".into(), json!(true));
+            }
+            if allows_reverse_takeover {
+                platform_additions.insert(
+                    crate::reverse_session_takeover::PEER_CAPABILITY.into(),
+                    json!(true),
+                );
+            }
             platform_additions.insert(
                 "is_installed".into(),
                 json!(crate::platform::is_installed()),
@@ -4054,6 +4093,22 @@ impl Connection<'_> {
                     _ => {}
                 },
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(windows)]
+                    Some(misc::Union::RemoteMouseCaptureWatch(watch)) => {
+                        if self.is_authed_remote_conn()
+                            && self.peer_keyboard_enabled()
+                            && watch.enabled
+                            && watch.token != 0
+                            && watch.token != self.mouse_capture_watch.0.token
+                        {
+                            self.mouse_capture_watch.0.subscribe(watch.token);
+                            self.mouse_capture_watch.1 = watch.display;
+                            hbb_common::throttled_log!(Duration::from_secs(2), info,
+                                "[RemoteCapture] host subscribed (display {})", watch.display);
+                        } else if !watch.enabled {
+                            self.mouse_capture_watch.0.unsubscribe(watch.token);
+                        }
+                    }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
                     }
@@ -6056,6 +6111,64 @@ impl Connection<'_> {
         }
     }
 
+    fn mouse_capture_watched(&self) -> bool {
+        #[cfg(windows)]
+        return self.mouse_capture_watch.0.token != 0;
+        #[cfg(not(windows))]
+        false
+    }
+
+    #[cfg(windows)]
+    async fn send_mouse_capture_state(&mut self) {
+        use super::mouse_capture_watch::Sample;
+        let (watch, display) = &self.mouse_capture_watch;
+        let token = watch.token;
+        let only_remote = AUTHED_CONNS.lock().ok().is_some_and(|conns| {
+            conns
+                .iter()
+                .filter(|c| c.conn_type == AuthConnType::Remote)
+                .count()
+                == 1
+        });
+        let sample = if self.is_authed_remote_conn() && self.peer_keyboard_enabled() && only_remote
+        {
+            let displays = super::display_service::get_sync_displays();
+            let sample = crate::platform::windows::mouse_capture_sample;
+            let observed = if *display == -1 {
+                displays.iter().map(sample).find(|value| *value != Sample::Unknown)
+            } else {
+                usize::try_from(*display)
+                    .ok()
+                    .and_then(|index| displays.get(index))
+                    .map(sample)
+            };
+            observed.unwrap_or(Sample::Unknown)
+        } else {
+            Sample::Unknown
+        };
+        if let Some(state) = self
+            .mouse_capture_watch
+            .0
+            .update(sample, std::time::Instant::now())
+        {
+            hbb_common::throttled_log!(
+                Duration::from_secs(5),
+                debug,
+                "[RemoteCapture] host state: {:?}",
+                state
+            );
+            let mut misc = Misc::new();
+            misc.set_remote_mouse_capture_state(RemoteMouseCaptureState {
+                token,
+                state: state as i32,
+                ..Default::default()
+            });
+            let mut message = Message::new();
+            message.set_misc(misc);
+            self.send(message).await;
+        }
+    }
+
     fn is_authed_remote_conn(&self) -> bool {
         if let Some(id) = self.authed_conn_id.as_ref() {
             return id.conn_type() == AuthConnType::Remote;
@@ -7133,6 +7246,58 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
+    #[cfg(windows)]
+    reverse_desktop: Option<crate::reverse_session_takeover::IncomingDesktop>,
+}
+
+#[cfg(windows)]
+impl Connection<'_> {
+    fn reverse_desktop_identity(
+        &self,
+        conn_type: AuthConnType,
+    ) -> Option<crate::reverse_session_takeover::IncomingDesktop> {
+        use crate::reverse_session_takeover::{policy_peer, IncomingDesktop};
+        if !self.direct_ip_access || conn_type != AuthConnType::Remote {
+            return None;
+        }
+        let peer = match self.ip.parse().ok()? {
+            std::net::IpAddr::V4(peer) => peer,
+            std::net::IpAddr::V6(peer) => peer.to_ipv4_mapped()?,
+        };
+        (policy_peer() == Some(peer)).then(|| IncomingDesktop {
+            peer,
+            token: uuid::Uuid::new_v4().to_string(),
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn snapshot_reverse_desktop(peer: std::net::Ipv4Addr) -> Option<String> {
+    use crate::reverse_session_takeover::{only_reverse_session, policy_peer};
+    if policy_peer() != Some(peer) {
+        return None;
+    }
+    let conns = AUTHED_CONNS.lock().ok()?;
+    let eligible = conns.iter().filter_map(|conn| conn.reverse_desktop.as_ref());
+    only_reverse_session(peer, eligible).map(|incoming| incoming.token.clone())
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_reverse_desktop(peer: std::net::Ipv4Addr, token: &str) {
+    use crate::reverse_session_takeover::{matches_snapshot, policy_peer};
+    if policy_peer() != Some(peer) {
+        return;
+    }
+    let Ok(conns) = AUTHED_CONNS.lock() else {
+        return;
+    };
+    if let Some(conn) = conns.iter().find(|conn| {
+        conn.reverse_desktop
+            .as_ref()
+            .is_some_and(|incoming| matches_snapshot(incoming, peer, token))
+    }) {
+        allow_err!(conn.sender.send(Data::ReverseDesktopReplaced));
+    }
 }
 
 mod raii {
@@ -7181,6 +7346,7 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            #[cfg(windows)] reverse_desktop: Option<crate::reverse_session_takeover::IncomingDesktop>,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
@@ -7191,6 +7357,8 @@ mod raii {
                 session_key,
                 sender,
                 printer,
+                #[cfg(windows)]
+                reverse_desktop,
             });
             Self::check_wake_lock();
             use std::sync::Once;
@@ -8242,6 +8410,8 @@ mod test {
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,
+            #[cfg(windows)]
+            reverse_desktop: None,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;

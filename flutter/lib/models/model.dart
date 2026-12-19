@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -241,6 +242,10 @@ class FfiModel with ChangeNotifier {
       }
     }
 
+    if (hadKeyboardPerm != hasKeyboardPerm) {
+      parent.target?.inputModel.refreshRemoteCaptureWatch();
+    }
+
     debugPrint('updatePermission: $_permissions');
     notifyListeners();
   }
@@ -355,6 +360,10 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'cursor_id') {
         updateLastCursorId(evt);
         handleCursorId(evt);
+      } else if (name == 'remote_mouse_capture') {
+        parent.target?.inputModel.observeRemoteMouseCapture(
+            int.tryParse(evt['token'] ?? '') ?? 0,
+            int.tryParse(evt['state'] ?? '') ?? 0);
       } else if (name == 'cursor_position') {
         await parent.target?.cursorModel.updateCursorPosition(evt, peerId);
       } else if (name == 'clipboard') {
@@ -1489,6 +1498,9 @@ class FfiModel with ChangeNotifier {
     }
 
     _pi.isSet.value = true;
+    if (isWindows && connType == ConnType.defaultConn) {
+      parent.target?.inputModel.restoreRemoteCapturePreference();
+    }
     stateGlobal.resetLastResolutionGroupValues(peerId);
 
     if (isDesktop || isWebDesktop) {
@@ -1849,6 +1861,7 @@ class FfiModel with ChangeNotifier {
     }
     if (_viewOnly != value) {
       _viewOnly = value;
+      parent.target?.inputModel.refreshRemoteCaptureWatch();
       notifyListeners();
     }
   }
@@ -4531,7 +4544,10 @@ class PeerInfo with ChangeNotifier {
   String platform = '';
   bool sasEnabled = false;
   bool isSupportMultiUiSession = false;
-  int currentDisplay = 0;
+  final _currentDisplay = ValueNotifier<int>(0);
+  ValueListenable<int> get currentDisplayListenable => _currentDisplay;
+  int get currentDisplay => _currentDisplay.value;
+  set currentDisplay(int value) => _currentDisplay.value = value;
   int primaryDisplay = kInvalidDisplayIndex;
   RxList<Display> displays = <Display>[].obs;
   Features features = Features();

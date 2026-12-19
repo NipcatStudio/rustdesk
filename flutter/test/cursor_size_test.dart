@@ -54,6 +54,8 @@ class _Image extends ChangeNotifier implements ImageModel {
 class _Input extends Fake implements InputModel {
   @override
   final relativeMouseMode = false.obs;
+  @override
+  final followRemoteMouseCapture = false.obs;
 }
 
 class _Display extends Display {
@@ -333,5 +335,16 @@ Future<void> _checkView(WidgetTester tester, (String, bool) mode,
     final key = cursor.nativeKey(cursor.cache, cursor.cache.scale);
     _expectSize(registrations.singleWhere((v) => v['name'] == key), (w, w));
   }
+  MouseCursor shownCursor() =>
+      tester.widget<MouseRegion>(find.byType(MouseRegion).first).cursor;
+  ffi.inputModel.followRemoteMouseCapture.value = true;
+  await tester.pump();
+  expect(shownCursor(), SystemMouseCursors.basic);
+  ffi.inputModel.relativeMouseMode.value = true;
+  await tester.pump();
+  expect(shownCursor(), SystemMouseCursors.none);
+  ffi.inputModel.relativeMouseMode.value = false;
+  await tester.pump();
+  expect(shownCursor(), SystemMouseCursors.basic);
   await tester.pumpWidget(const SizedBox.shrink());
 }

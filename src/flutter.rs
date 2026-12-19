@@ -700,6 +700,15 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    #[cfg(windows)]
+    fn set_remote_mouse_capture(&self, token: u32, state: i32) {
+        self.push_event(
+            "remote_mouse_capture",
+            &[("token", token.to_string()), ("state", state.to_string())],
+            &[],
+        );
+    }
+
     /// unused in flutter, use switch_display or set_peer_info
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
 
