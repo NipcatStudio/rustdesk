@@ -139,6 +139,14 @@ jobs:
       - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
         with:
           version: '15.0.6'
+      - name: Ensure unzip is available for Flutter
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+            if ($LASTEXITCODE) { throw 'unzip install failed' }
+            $chocoBin = Split-Path (Get-Command choco).Source
+            Add-Content -Path $env:GITHUB_PATH -Value $chocoBin
+          }
       - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
           channel: stable
