@@ -1,5 +1,6 @@
 """Offline tests with synthetic code and mocked macOS commands."""
 
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import macos_load_smoke as smoke
 
 ADHOC = "CodeDirectory v=20500 flags=0x2(adhoc)\nTeamIdentifier=not set\nSignature=adhoc"
 DEVELOPER = ("CodeDirectory v=20500 flags=0x10000(runtime)\nTeamIdentifier=ABCDEFGHIJ\n"
-             "Authority=Developer ID Application: Example")
+             "Authority=Developer ID Application: Example\nTimestamp=Dec 20, 2026 at 12:00:00 PM")
 
 
 class SigningTests(unittest.TestCase):
@@ -75,6 +76,14 @@ class SigningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 signing.signature(invalid, "developer")
 
+    def test_developer_requires_secure_timestamp(self):
+        self.assertEqual(signing.signature(DEVELOPER, "developer"), "ABCDEFGHIJ")
+        missing = DEVELOPER.split("\nTimestamp=")[0]
+        for invalid in (missing, missing + "\nTimestamp=  ", DEVELOPER.replace("Timestamp=", "Signed Time="),
+                        DEVELOPER.replace("Timestamp=", "OtherTimestamp=")):
+            with self.assertRaisesRegex(ValueError, "timestamp"):
+                signing.signature(invalid, "developer")
+
     def test_team_mismatch_on_second_slice_fails_despite_deep_verify(self):
         def output(cmd, **kwargs):
             if cmd[0] == "lipo":
@@ -119,8 +128,45 @@ class SigningTests(unittest.TestCase):
                 smoke.smoke_dmg("test.dmg", "adhoc")
         attach, detach = [call.args[0] for call in run.call_args_list]
         self.assertIn("-readonly", attach)
+        self.assertEqual(run.call_args_list[0].kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual(detach, ["hdiutil", "detach", attach[-2]])
         self.assertFalse(attach[-2].exists())
+
+    def run_mounted(self, failures, primary=None):
+        # Simulate the mount without launching any code or touching real disks.
+        busy = subprocess.CalledProcessError(1, "hdiutil detach", stderr="Resource busy")
+        with patch("subprocess.run", side_effect=[None] + [busy] * failures + [None]) as run, \
+                patch("time.sleep") as sleep, patch("tempfile.mkdtemp", return_value=str(self.app.parent)), \
+                patch.object(smoke, "smoke", side_effect=primary), patch.object(Path, "is_mount", return_value=True):
+            self.run_calls = run
+            self.sleep_calls = sleep
+            smoke.smoke_dmg("test.dmg", "adhoc")
+
+    def test_transient_detach_failure_retries_without_force(self):
+        self.run_mounted(2)
+        self.assertEqual(self.run_calls.call_count, 4)
+        self.assertEqual([call.args[0] for call in self.sleep_calls.call_args_list], [1, 2])
+        for call in self.run_calls.call_args_list[1:]:
+            self.assertEqual(call.args[0], ["hdiutil", "detach", self.app.parent])
+
+    def test_force_is_last_resort_and_final_failure_blocks_success(self):
+        self.run_mounted(6)
+        self.assertEqual(self.run_calls.call_count, 8)
+        for call in self.run_calls.call_args_list[1:-1]:
+            self.assertNotIn("-force", call.args[0])
+        self.assertIn("-force", self.run_calls.call_args.args[0])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_mounted(7)
+        self.assertEqual(self.run_calls.call_count, 8)
+        self.assertEqual(self.sleep_calls.call_count, 6)
+
+    def test_detach_failure_logs_and_preserves_primary_exception(self):
+        failure = RuntimeError("dyld failed")
+        with patch("sys.stderr", new_callable=StringIO) as log, self.assertRaises(RuntimeError) as caught:
+            self.run_mounted(7, failure)
+        self.assertIs(caught.exception, failure)
+        self.assertIn("detach", log.getvalue())
+        self.assertEqual(self.run_calls.call_count, 8)
 
 
 if __name__ == "__main__":

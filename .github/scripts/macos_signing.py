@@ -73,6 +73,8 @@ def signature(info, mode):
         if not re.fullmatch(r"[A-Z0-9]{10}", team) or flags != 0x10000 or not re.search(
                 r"^Authority=Developer ID Application:", info, re.M):
             raise ValueError("Expected Developer ID Application with Hardened Runtime")
+        if not re.search(r"^Timestamp=[ \t]*\S", info, re.M):
+            raise ValueError("Developer ID requires a secure timestamp")
     else:
         raise ValueError("Unknown signing mode")
     return team

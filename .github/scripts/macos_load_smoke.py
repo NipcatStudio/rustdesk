@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from macos_signing import CORE, FLUTTER, MAIN, SERVICE, verify
 
@@ -55,22 +56,48 @@ def smoke(app, mode):
             launch(app / target, home, expected)
 
 
+def detach(mount):
+    # Indexing can keep a newly mounted image busy for a few seconds.
+    for attempt in range(7):
+        force = attempt == 6
+        command = ["hdiutil", "detach", mount]
+        if force:
+            command.append("-force")
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=20)
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if force:
+                raise
+            time.sleep(min(2 ** attempt, 4))
+
+
 def smoke_dmg(image, mode):
     mount = Path(tempfile.mkdtemp()).resolve()
+    passed = False
     try:
         subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
-                        "-mountpoint", mount, image], check=True)
+                        "-mountpoint", mount, image], stdin=subprocess.DEVNULL, check=True)
         try:
             app = mount / "RustDesk.app"
             if app.is_symlink() or not app.is_dir():
                 raise ValueError("DMG must contain RustDesk.app")
             smoke(app, mode)
+            passed = True
         finally:
-            subprocess.run(["hdiutil", "detach", mount], check=True)
+            try:
+                detach(mount)
+            except (OSError, subprocess.SubprocessError) as error:
+                if passed:
+                    raise
+                print(f"DMG detach also failed: {error}", file=sys.stderr)
     finally:
         # Never recursively remove a mount point, even on a failed detach.
-        if mount.exists() and not mount.is_mount():
-            mount.rmdir()
+        try:
+            if mount.exists() and not mount.is_mount():
+                mount.rmdir()
+        except OSError as error:
+            print(f"Could not remove mount directory: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
