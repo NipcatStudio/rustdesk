@@ -272,7 +272,8 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.3'
       SHORT_VERSION: ${{ needs.prepare.outputs.short }}
-      HAS_CERT: ${{ secrets.MACOS_P12_BASE64 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+      HAS_CERT: ${{ inputs.dry_run != true && secrets.MACOS_P12_BASE64 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
       BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -326,15 +327,22 @@ jobs:
           cargo test --locked --release --lib --features "$features" -- nipcat_ reverse_session_takeover::tests server::mouse_capture_watch::tests
           cd flutter && flutter test test/connection_manager_presentation_test.dart test/remote_display_tabs_test.dart test/remote_mouse_capture_test.dart test/cursor_size_test.dart
       - name: Import optional Developer ID
-        if: env.HAS_CERT == 'true'
+        if: inputs.dry_run != true && env.HAS_CERT == 'true'
         uses: apple-actions/import-codesign-certs@253ddeeac23f2bdad1646faac5c8c2832e800071
         with:
-          p12-file-base64: ${{ secrets.MACOS_P12_BASE64 }}
-          p12-password: ${{ secrets.MACOS_P12_PASSWORD }}
+          p12-file-base64: ${{ inputs.dry_run != true && secrets.MACOS_P12_BASE64 || '' }}
+          p12-password: ${{ inputs.dry_run != true && secrets.MACOS_P12_PASSWORD || '' }}
       - name: Sign and package
         env:
-          SIGNER: ${{ secrets.MACOS_P12_BASE64 && secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+          SIGNER: ${{ inputs.dry_run != true && env.HAS_CERT == 'true' && secrets.MACOS_CODESIGN_IDENTITY || '-' }}
         run: |
+          set -euo pipefail
+          mode=adhoc
+          if [[ "$SIGNER" != - ]]; then
+            test "$DRY_RUN" = false
+            mode=developer
+          fi
+          echo "SIGNING_MODE=$mode" >> "$GITHUB_ENV"
           app=flutter/build/macos/Build/Products/Release/RustDesk.app
           plist="$app/Contents/Info.plist"
           test "$(plutil -extract CFBundleName raw "$plist")" = RustDesk
@@ -344,24 +352,27 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$SHORT_VERSION"
           test "$(plutil -extract CFBundleVersion raw "$plist")" = "$BUILD_NUMBER"
           bash .github/scripts/sign-macos-app.sh "$app" "$SIGNER" flutter/macos/Runner/Release.entitlements
+          python3 -B .github/scripts/macos_load_smoke.py "$app" "$mode"
           CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           mkdir artifacts
           dmg="artifacts/rustdesk-$TAG-aarch64.dmg"
           create-dmg --icon RustDesk.app 200 190 --hide-extension RustDesk.app --window-size 800 400 --app-drop-link 600 185 "$dmg" "$app"
-          if [[ "$SIGNER" != '-' ]]; then codesign --timestamp --sign "$SIGNER" "$dmg"; fi
+          if [[ "$mode" == developer ]]; then codesign --timestamp --sign "$SIGNER" "$dmg"; fi
       - name: Notarize when credentials are available
+        if: inputs.dry_run != true && env.SIGNING_MODE == 'developer'
         env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          SIGNED: ${{ secrets.MACOS_P12_BASE64 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
+          APPLE_ID: ${{ inputs.dry_run != true && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ inputs.dry_run != true && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ inputs.dry_run != true && secrets.APPLE_APP_PASSWORD || '' }}
         run: |
-          if [[ "$SIGNED" == true && -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
             dmg="artifacts/rustdesk-$TAG-aarch64.dmg"
             xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
             xcrun stapler staple "$dmg"
           fi
+      - name: Verify signatures and smoke test the mounted release image
+        run: python3 -B .github/scripts/macos_load_smoke.py "artifacts/rustdesk-$TAG-aarch64.dmg" "$SIGNING_MODE"
       - run: node scripts/nipcat-release/nipcat-release-notes.mjs package "$TAG" macos
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

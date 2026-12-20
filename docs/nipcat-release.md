@@ -14,6 +14,8 @@ For `vX.Y.Z-nipcat.N` the MSI version is `X.Y.Z.N`. Windows Installer compares t
 
 Without a certificate the workflow signs the app ad hoc. Gatekeeper may require separate approval. For Developer ID signing provide `MACOS_P12_BASE64`, `MACOS_P12_PASSWORD` and the unquoted `MACOS_CODESIGN_IDENTITY`. For notarization also provide `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. Keep signing values in Actions secrets.
 
+Dry runs always use ad-hoc signing and skip certificate import, timestamping and notarization. The [macOS signing and load checks](nipcat-macos-signing.md) run before packaging and on the final mounted image. Use a new release serial for the macOS fix. The original `v1.5.5-nipcat.1` image fails to launch.
+
 ## Review upstream changes
 
 The weekly or manual check replays linear custom commits onto the upstream stable tag in a detached tree. It requires the reviewed workflow definitions to be unchanged. A clean run proposes a draft candidate. Resolve conflicts and nonlinear histories manually. The bot never updates main. Review the candidate and run both builds before adopting a new baseline. A merge commit in the customization range will stop the next automatic replay.
